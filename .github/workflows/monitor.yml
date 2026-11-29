@@ -1,0 +1,87 @@
+name: Monitor PS5
+
+# Avviato da cron-job.org ogni 3 minuti tramite l'API workflow_dispatch.
+# Nessun trigger `schedule`: la cadenza è gestita esternamente.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write # solo per salvare state.json sul branch dedicato
+
+# Mai due esecuzioni in parallelo: evita conflitti sullo stato.
+# Se ne arriva una nuova mentre un'altra è in coda, quella in coda viene sostituita.
+concurrency:
+  group: ps5-monitor
+  cancel-in-progress: false
+
+env:
+  STATE_BRANCH: monitor-state
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Recupera lo stato precedente
+        run: |
+          set -euo pipefail
+          # exit 2 = branch inesistente (prima esecuzione); qualsiasi altro errore blocca il job,
+          # così un problema di rete non viene scambiato per "nessuno stato" (evita notifiche doppie).
+          set +e
+          git ls-remote --exit-code --heads origin "$STATE_BRANCH" >/dev/null
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            git fetch --depth=1 origin "$STATE_BRANCH"
+            git show FETCH_HEAD:state.json > state.json
+            echo "Stato precedente:"; cat state.json
+          elif [ "$rc" -eq 2 ]; then
+            echo "Nessuno stato precedente: prima esecuzione."
+          else
+            echo "::error::Impossibile leggere il branch di stato (git ls-remote exit $rc)"
+            exit 1
+          fi
+          cp state.json state.prev.json 2>/dev/null || : > state.prev.json
+
+      - name: Controlla disponibilità
+        id: check
+        continue-on-error: true
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NOTIFY_ERRORS: ${{ vars.NOTIFY_ERRORS || 'false' }}
+        run: python3 monitor.py --state state.json
+
+      - name: Salva lo stato (solo se cambiato)
+        if: always() && hashFiles('state.json') != ''
+        run: |
+          set -euo pipefail
+          if cmp -s state.json state.prev.json; then
+            echo "Stato invariato: nessun commit."
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          cp state.json "$tmp/state.json"
+          cd "$tmp"
+          git init -q -b "$STATE_BRANCH"
+          git add state.json
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Aggiorna stato monitor PS5"
+          # Branch con un solo commit (sovrascritto): niente storia che cresce ogni 5 minuti.
+          git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$STATE_BRANCH"
+          echo "Stato salvato su $STATE_BRANCH."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Segnala errore del controllo
+        if: steps.check.outcome == 'failure'
+        run: |
+          echo "::error::Il controllo è fallito (vedi il passo 'Controlla disponibilità'). La console NON è stata considerata disponibile."
+          exit 1
